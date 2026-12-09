@@ -31,3 +31,9 @@ Após a revisão, reconciliar cada dia independentemente e também nos ciclos qu
 Acrescentar uma barra de meta diária. Partir de 15% e abater somente o que passou de 15% ontem, com piso zero. Se ontem tiver ficado abaixo de 15%, manter a referência de 15%. Com 16% ontem e 11% hoje, mostrar meta de 14%, barra preenchida em 11 de 14 e 3 pontos percentuais restantes. Usar asterisco para estimativas, suspender a folga quando o consumo de hoje estiver parcial e manter a previsão do ciclo separada. Ocultar a meta antiga à meia-noite ou quando a leitura perder validade.
 
 Após a revisão, limitar a folga principal pelo menor valor entre a meta diária e a previsão do ciclo. Se o ciclo não tiver folga, destacar isso mesmo quando a meta diária ainda estiver abaixo do teto. Quando ontem estiver parcial, abater o excesso já medido e mostrar a meta e a folga como valores máximos, que podem cair com novas leituras. A barra mantém o progresso em relação à meta diária.
+
+## Layout em paisagem no M7
+
+Empilhar o cartão nativo de cotas e o widget de orçamento na página AI quotas, cada um usando toda a largura e metade da altura. No widget inferior, usar a largura disponível para colocar meta e previsão ao lado do gráfico e do total semanal. Manter o layout em retrato e as demais páginas. Validar os dois cartões e a legibilidade do histórico no navegador antes de conferir no M7.
+
+Aplicar ao widget de consumo diário a superfície e a borda do cartão nativo do PhoneBox. Usar a tipografia, os tons de texto, os divisores e as cores de destaque dos demais cartões. Manter a meta como informação principal, seguida pela previsão do ciclo, sem alterar os cálculos.

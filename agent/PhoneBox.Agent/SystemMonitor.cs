@@ -68,6 +68,9 @@ public sealed partial class SystemMonitor(ILogger<SystemMonitor> log, ConfigStor
         _ = Task.Run(() => GpuLoop(ct), ct);
         _ = Task.Run(() => CpuTempLoop(ct), ct);
 
+#if WINDOWS
+        using var cpuUtility = new WindowsCpuUtility();
+#endif
         var (idle0, total0) = CpuTimes();
         var net = new NetworkRateSampler(NetBytes, log);
         net.Sample(Chosen(), Stopwatch.GetTimestamp());
@@ -80,6 +83,9 @@ public sealed partial class SystemMonitor(ILogger<SystemMonitor> log, ConfigStor
             var (idle1, total1) = CpuTimes();
             var total = total1 - total0;
             double? cpu = total > 0 ? Math.Clamp(100.0 * (total - (idle1 - idle0)) / total, 0, 100) : null;
+#if WINDOWS
+            cpu = cpuUtility.Sample() ?? cpu;
+#endif
             (idle0, total0) = (idle1, total1);
 
             var (down, up) = net.Sample(Chosen(), Stopwatch.GetTimestamp());

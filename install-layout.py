@@ -23,8 +23,8 @@ if widget is None:
 
     config["codexBar"]["codexLiveQuota"] = True
     page["upright"] = True
-    page["widgets"][0].update(x=0, y=0, w=5, h=6, upright={"x": 0, "y": 0, "w": 6, "h": 5})
-    widget = {"id": key, "type": "html", "x": 5, "y": 0, "w": 7, "h": 6,
+    page["widgets"][0].update(x=0, y=0, w=12, h=3, upright={"x": 0, "y": 0, "w": 6, "h": 5})
+    widget = {"id": key, "type": "html", "x": 0, "y": 3, "w": 12, "h": 3,
               "upright": {"x": 0, "y": 5, "w": 6, "h": 7}, "options": {}}
     page["widgets"].append(widget)
 if widget["type"] != "html":

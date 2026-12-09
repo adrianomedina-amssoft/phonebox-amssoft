@@ -1,27 +1,76 @@
 <style>
-body { margin: 0; font: 14px system-ui, sans-serif; color: #eef3fb; background: #131b29; }
-main { padding: 10px; }
+:root {
+  --text: #eef2f6;
+  --muted: #8a94a3;
+  --line: rgba(255, 255, 255, .08);
+  --accent: #2dd4bf;
+  --warn: #fbbf24;
+  --over: #f87171;
+}
+body {
+  margin: 0;
+  font: 13px Roboto, "Segoe UI", system-ui, sans-serif;
+  font-variant-numeric: tabular-nums;
+  color: var(--text);
+  background: transparent;
+}
+main { padding: 10px 14px; }
 h1, p { margin: 0 0 5px; }
-h1 { font-size: 1em; }
-strong { font-size: 1.35em; }
-small,p { color: #c1cedd; }
-[data-level="near"] { color: #ffdc78; }
-[data-level="over"] { color: #ffacaa; }
-#daily-goal { background: #202e44; border-radius: 8px; padding: 8px; margin-bottom: 7px; }
-#goal-progress { display: block; width: 100%; height: 10px; margin: 4px 0; accent-color: #55cdbd; }
+h1 { font-size: 15px; }
+small, p { color: var(--muted); }
+small { font-size: 11.5px; }
+#goal-status { color: var(--text); font-size: 19px; }
+#headline { font-size: 12px; font-weight: 600; }
+#daily-goal { border-bottom: 1px solid var(--line); padding: 4px 0 8px; margin-bottom: 7px; }
+#goal-progress { display: block; width: 100%; height: 8px; margin: 4px 0; accent-color: var(--accent); }
 #goal-progress[hidden] { display: none; }
-#daily-goal[data-level="near"] #goal-progress { accent-color: #ffdc78; }
-#daily-goal[data-level="over"] #goal-progress { accent-color: #ffacaa; }
+[data-level="near"], #daily-goal[data-level="near"] #goal-status { color: var(--warn); }
+[data-level="over"], #daily-goal[data-level="over"] #goal-status { color: var(--over); }
+#daily-goal[data-level="near"] #goal-progress { accent-color: var(--warn); }
+#daily-goal[data-level="over"] #goal-progress { accent-color: var(--over); }
+#cycle-usage { color: var(--text); font-weight: 650; }
 figure { margin: 7px 0 0; }
 ul { padding: 0; margin: 0; list-style: none; display: flex; }
-li { flex: 1; min-width: 0; text-align: center; font-size: .77em; }
-.track { position: relative; height: 52px; background: #202e44; }
-.track::after { content: ""; position: absolute; bottom: var(--reference); left: 0; right: 0; border-top: 1px dashed #ffdc78; }
-.bar { position: absolute; inset: auto 16% 0; background: #55cdbd; }
-.partial .bar { background: #8a9bb5; }
+li { flex: 1; min-width: 0; text-align: center; font-size: 11px; color: var(--text); }
+.track { position: relative; height: 52px; margin: 4px 0; border-bottom: 1px solid var(--line); }
+.track::after { content: ""; position: absolute; bottom: var(--reference); inset-inline: 0; border-top: 1px dashed var(--warn); }
+.bar {
+  position: absolute;
+  inset: auto 0 0;
+  width: min(64%, 48px);
+  margin-inline: auto;
+  border-radius: 4px 4px 0 0;
+  background: var(--accent);
+}
+.partial .bar { background: var(--muted); }
+/* The iframe viewport is the space assigned to the widget by PhoneBox. */
+@media (min-width: 500px) {
+  main {
+    box-sizing: border-box;
+    min-height: 100vh;
+    display: grid;
+    grid-template-columns: minmax(0, 2fr) minmax(0, 3fr);
+    align-items: start;
+    align-content: center;
+    gap: 16px;
+    padding: 8px 14px;
+  }
+  .history { border-inline-start: 1px solid var(--line); padding-inline-start: 16px; }
+  figure { margin-top: 0; }
+  .track { height: clamp(52px, 40vh, 108px); }
+}
+@media (min-width: 500px) and (max-height: 240px) {
+  body { font-size: 13px; }
+  main { gap: 10px; padding: 5px 10px; }
+  h1, p { margin-bottom: 3px; }
+  #goal-status { font-size: 16px; }
+  #daily-goal { padding: 3px 0 5px; margin-bottom: 4px; }
+  .history { padding-inline-start: 10px; }
+}
 </style>
 <main lang="pt-BR">
-<h1>Codex · cota semanal</h1>
+<div>
+<h1>Consumo diário</h1>
 <section id="daily-goal" aria-label="Meta diária" hidden>
 <p><small id="goal-label"></small></p>
 <p><strong id="goal-status"></strong></p>
@@ -30,10 +79,13 @@ li { flex: 1; min-width: 0; text-align: center; font-size: .77em; }
 </section>
 <p><strong id="headline">Aguardando leitura</strong></p>
 <p id="details"></p>
+</div>
+<div class="history">
 <figure><figcaption><small>Linha: 15% ao dia · * parcial ou estimado</small></figcaption>
 <ul id="days" role="list"></ul></figure>
 <p><small id="cycle-usage"></small></p>
 <small id="reset"></small>
+</div>
 </main>
 <script>
 (function () {

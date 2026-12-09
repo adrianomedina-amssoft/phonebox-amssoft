@@ -1,0 +1,159 @@
+<style>
+body { margin: 0; font: 14px system-ui, sans-serif; color: #eef3fb; background: #131b29; }
+main { padding: 10px; }
+h1, p { margin: 0 0 5px; }
+h1 { font-size: 1em; }
+strong { font-size: 1.35em; }
+small,p { color: #c1cedd; }
+[data-level="near"] { color: #ffdc78; }
+[data-level="over"] { color: #ffacaa; }
+#daily-goal { background: #202e44; border-radius: 8px; padding: 8px; margin-bottom: 7px; }
+#goal-progress { display: block; width: 100%; height: 10px; margin: 4px 0; accent-color: #55cdbd; }
+#goal-progress[hidden] { display: none; }
+#daily-goal[data-level="near"] #goal-progress { accent-color: #ffdc78; }
+#daily-goal[data-level="over"] #goal-progress { accent-color: #ffacaa; }
+figure { margin: 7px 0 0; }
+ul { padding: 0; margin: 0; list-style: none; display: flex; }
+li { flex: 1; min-width: 0; text-align: center; font-size: .77em; }
+.track { position: relative; height: 52px; background: #202e44; }
+.track::after { content: ""; position: absolute; bottom: var(--reference); left: 0; right: 0; border-top: 1px dashed #ffdc78; }
+.bar { position: absolute; inset: auto 16% 0; background: #55cdbd; }
+.partial .bar { background: #8a9bb5; }
+</style>
+<main lang="pt-BR">
+<h1>Codex · cota semanal</h1>
+<section id="daily-goal" aria-label="Meta diária" hidden>
+<p><small id="goal-label"></small></p>
+<p><strong id="goal-status"></strong></p>
+<progress id="goal-progress" aria-labelledby="goal-label" aria-describedby="goal-status" hidden></progress>
+<small id="goal-context"></small>
+</section>
+<p><strong id="headline">Aguardando leitura</strong></p>
+<p id="details"></p>
+<figure><figcaption><small>Linha: 15% ao dia · * parcial ou estimado</small></figcaption>
+<ul id="days" role="list"></ul></figure>
+<p><small id="cycle-usage"></small></p>
+<small id="reset"></small>
+</main>
+<script>
+(function () {
+  var report;
+  var expiryTimer;
+  var headline = document.getElementById('headline');
+  var details = document.getElementById('details');
+  var days = document.getElementById('days');
+  var cycleUsage = document.getElementById('cycle-usage');
+  var reset = document.getElementById('reset');
+  var goal = document.getElementById('daily-goal');
+  var goalLabel = document.getElementById('goal-label');
+  var goalStatus = document.getElementById('goal-status');
+  var goalContext = document.getElementById('goal-context');
+  var goalProgress = document.getElementById('goal-progress');
+  function pct(value) {
+    return Number(value.toFixed(1)).toLocaleString('pt-BR') + '%';
+  }
+  function pointLabel(value) {
+    return value.toLocaleString('pt-BR') +
+      (value === 1 ? ' ponto percentual' : ' pontos percentuais');
+  }
+  function renderGoal(fresh) {
+    goal.hidden = !fresh;
+    if (!fresh) return;
+    var todayIndex = report.days.findIndex(function (day) { return day.today; });
+    var today = report.days[todayIndex];
+    var yesterday = report.days[todayIndex - 1];
+    var measuredYesterday = yesterday && yesterday.used != null;
+    var uncertainYesterday = yesterday && (yesterday.partial || !measuredYesterday);
+    var target = measuredYesterday ? Math.max(0, 15 - Math.max(0, yesterday.used - 15)) : 15;
+    var used = today && !today.partial ? today.used : null;
+    goalLabel.textContent = 'Meta de hoje: ' + (uncertainYesterday ? 'até ' : '') + pct(target) +
+      (target < 15 && (yesterday.estimated || uncertainYesterday) ? '*' : '');
+    goalProgress.hidden = used == null || target === 0;
+    goalContext.textContent = measuredYesterday ?
+      'Ontem: ' + pct(yesterday.used) + (yesterday.partial ? '* (parcial)' : yesterday.estimated ? '*' : '') +
+      ' · referência: 15% ao dia' :
+      'Referência: 15% ao dia · ontem sem total confirmado';
+    var difference = used == null ? null : Math.round((target - used) * 10) / 10;
+    var cycleStops = report.available != null && report.available <= 0;
+    var cycleLimits = difference > 0 && report.available != null && report.available < difference;
+    goal.dataset.level = cycleStops || difference < 0 ? 'over' :
+      cycleLimits || (used != null && used >= target * 0.8) ? 'near' : '';
+    if (cycleStops) {
+      goalStatus.textContent = 'Sem folga pelo ritmo do ciclo';
+    } else if (used == null) {
+      goalStatus.textContent = 'Folga de hoje ainda indisponível';
+    } else if (difference < 0) {
+      goalStatus.textContent = pointLabel(-difference) + ' acima da meta';
+    } else if (difference === 0) {
+      goalStatus.textContent = 'Meta de hoje atingida';
+    } else {
+      var remaining = cycleLimits ? report.available : difference;
+      goalStatus.textContent = (uncertainYesterday ? 'Até ' : 'Restam ') + pointLabel(remaining) +
+        (cycleLimits ? ' pelo ritmo do ciclo' : '');
+    }
+    if (used != null) goalLabel.textContent += ' · usado: ' + pct(used) + (today.estimated ? '*' : '');
+    if (used != null && target > 0) {
+      goalProgress.max = target;
+      goalProgress.value = Math.min(used, target);
+    }
+  }
+  function render() {
+    if (!report) return;
+    clearTimeout(expiryTimer);
+    var now = Date.now();
+    var sameDay = now < report.dayEndsAt;
+    var expiresAt = Math.min(report.dayEndsAt, report.resetAt, report.observedAt + 360000);
+    var fresh = report.live && now < expiresAt && now + 360000 >= report.publishedAt;
+    if (fresh) expiryTimer = setTimeout(render, expiresAt - now);
+    renderGoal(fresh);
+    headline.dataset.level = fresh ? report.level || '' : '';
+    if (!fresh) {
+      headline.textContent = 'Aguardando cota ao vivo';
+      details.textContent = report.remaining == null ? '' : 'Último saldo: ' + pct(report.remaining);
+    } else if (report.available == null) {
+      headline.textContent = 'Previsão do ciclo: base diária parcial';
+      details.textContent = 'Saldo: ' + pct(report.remaining) + ' · Ritmo até renovar: ' + pct(report.pace) + '/24h';
+    } else {
+      headline.textContent = report.level === 'over' ? 'Orçamento do ciclo ultrapassado hoje' :
+        (report.level === 'near' ? 'Perto do limite · ' : '') + pct(report.available) + ' hoje pelo ritmo do ciclo';
+      details.textContent = 'Hoje: ' + pct(report.spent) + (report.estimated ? '*' : '') +
+        ' de ' + pct(report.budget) + (report.futurePace == null ? '' :
+        ' · Próximos dias: ' + pct(report.futurePace) + '/24h');
+    }
+    reset.textContent = report.resetAt ? 'Renova ' + new Date(report.resetAt).toLocaleString('pt-BR', {
+      timeZone: 'America/Manaus', day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit'
+    }) + ' (Manaus) · alvo 99%' : '';
+    var chartUsed = report.days.reduce(function (sum, day) { return sum + (day.used || 0); }, 0);
+    var difference = Math.round((report.cycleUsed - chartUsed) * 10) / 10;
+    cycleUsage.textContent = report.cycleUsed == null ? '' :
+      (fresh ? 'Ciclo: ' : 'Última leitura do ciclo: ') + pct(report.cycleUsed) +
+      (difference > 0 ? ' · ' + pct(difference) + ' sem dia confirmado' :
+        difference < 0 ? ' · estimativas ainda não fecham com o total' : '');
+    days.textContent = '';
+    var scale = report.days.reduce(function (max, day) { return Math.max(max, day.used || 0); }, 20);
+    report.days.forEach(function (day) {
+      var item = document.createElement('li');
+      var track = document.createElement('div');
+      var bar = document.createElement('div');
+      var label = document.createElement('div');
+      if (day.partial) item.className = 'partial';
+      track.className = 'track';
+      track.setAttribute('aria-hidden', 'true');
+      track.style.setProperty('--reference', (1500 / scale) + '%');
+      bar.className = 'bar';
+      bar.style.height = day.used == null ? '0' : (day.used * 100 / scale) + '%';
+      label.textContent = (day.today && sameDay ? 'Hoje' : day.date) + ' ' +
+        (day.used == null ? '–' : pct(day.used)) + (day.partial || day.estimated ? '*' : '');
+      track.appendChild(bar);
+      item.appendChild(track);
+      item.appendChild(label);
+      days.appendChild(item);
+    });
+  }
+  phonebox.on('push', function (items) {
+    var entry = items['codex-daily-budget'];
+    if (entry && entry.data) { report = entry.data; render(); }
+  });
+  document.addEventListener('visibilitychange', render);
+}());
+</script>

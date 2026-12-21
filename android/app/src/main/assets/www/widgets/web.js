@@ -1,4 +1,4 @@
-import { $, API, I18n, LOCALE, PANEL_HEADERS, ago, api, h, haptic, icon, safeFetch, sizeCanvas, store, t, tick, toast, tp } from '../main.js';
+import { $, API, I18n, LOCALE, PANEL_HEADERS, ago, api, bridge, h, haptic, icon, safeFetch, sizeCanvas, store, t, tick, toast, tp } from '../main.js';
 import { W } from '../registry.js';
 import { cached, every, fmtNum, fresh, lines, pctSpan, sparkLine } from './helpers.js';
 
@@ -56,6 +56,8 @@ W.feeds = {
     if (o.title !== '') box.append(h('div', 'w-title', o.title || tp('News'), sub));
     box.append(list);
     let data = null, lastKey = '', busy = null;
+    let lastMinute = -1;
+    const refreshRows = [];
     const open = async (it) => {
       if (!it.openable || busy) return;
       // this widget's own option, not just whether some widget allows it (the agent checks the latter)
@@ -81,9 +83,18 @@ W.feeds = {
       }).slice(0, FEEDS_SHOWN);
       const canOpen = o.open === true && !!data?.canOpen;
       const read = feedsRead();
-      const key = JSON.stringify([!!data, canOpen, items.map((i) => i.id + (read.has(i.id) ? '.' : '')), data?.errors, Math.floor(Date.now() / 60_000)]);
-      if (key === lastKey) return;
+      const now = Date.now();
+      const minute = Math.floor(now / 60_000);
+      const key = JSON.stringify([!!data, canOpen, items.map((i) =>
+        [i.id, i.title, i.source, i.published, i.openable, i.hasImage, i.imageVersion, read.has(i.id)]), data?.errors, !items.length && !!data?.updated && !!data?.items?.length]);
+      if (key === lastKey) {
+        if (minute !== lastMinute) refreshRows.forEach((refresh) => refresh(now));
+        lastMinute = minute;
+        return;
+      }
       lastKey = key;
+      lastMinute = minute;
+      refreshRows.length = 0;
       const err = (data?.errors || []).filter((e) => !only || e.toLowerCase().startsWith(only + ':'));
       sub.replaceChildren(...(err.length ? [icon('warn')] : []));
       sub.title = err.join('\n');
@@ -93,19 +104,61 @@ W.feeds = {
         list.replaceChildren(h('div', 'empty', err.length ? err[0] : data.updated && (data.items || []).length ? t('w.feeds.noneFrom', { name: filterName }) : t('w.feeds.addInSettings')));
         return;
       }
-      // the list is rebuilt every minute (the ages): keep where it was scrolled to
       const top = list.scrollTop;
       list.replaceChildren(...items.map((it) => {
-        const meta = [showSource ? it.source : '', showTime && it.published ? ago(it.published) : ''].filter(Boolean).join(' · ');
+        const meta = ((showSource && it.source) || (showTime && it.published)) ? h('div', 'fd-m') : null;
         const link = it.openable && canOpen;
-        const row = h('div', 'fd-i' + (link ? ' link' + (read.has(it.id) ? ' read' : '') : ''), h('div', 'fd-t', it.title), meta ? h('div', 'fd-m', meta) : null);
-        row.onclick = () => open(it);
+        const row = h('div', 'fd-i' + (link ? ' link' + (read.has(it.id) ? ' read' : '') : ''), h('div', 'fd-t', it.title), meta);
+        const version = it.imageVersion ? `?v=${encodeURIComponent(it.imageVersion)}` : '';
+        const imageUrl = it.hasImage ? `${API}/feeds/image/${encodeURIComponent(it.id)}${version}` : null;
+        const photo = imageUrl ? h('img', 'fd-image') : null;
+        let retryAt = 0;
+        if (photo) {
+          photo.alt = '';
+          photo.loading = 'lazy';
+          photo.decoding = 'async';
+          photo.onload = () => photo.classList.remove('fd-retry');
+          photo.onerror = () => {
+            retryAt = Date.now() + 60_000;
+            photo.classList.add('fd-retry');
+          };
+          photo.src = imageUrl;
+          row.prepend(photo);
+        }
+        const refresh = (time) => {
+          if (meta) meta.textContent = [showSource ? it.source : '', showTime && it.published ? ago(it.published) : ''].filter(Boolean).join(' · ');
+          if (retryAt && time >= retryAt) {
+            retryAt = 0;
+            photo.src = imageUrl;
+          }
+        };
+        refresh(now);
+        refreshRows.push(refresh);
+        if (o.readOnTablet === true && it.openable && bridge?.isM7Build?.()) {
+          row.classList.add('fd-reader');
+          row.dataset.feedId = it.id;
+          row.setAttribute('role', 'button');
+          row.tabIndex = 0;
+          row.onclick = () => {
+            if (bridge.isFeedArticleOpen?.() || !bridge.openFeedArticle?.(it.id)) return;
+            window.addEventListener('phonebox-feed-closed', () => {
+              const current = Array.from(list.children).find(card => card.dataset.feedId === it.id);
+              current?.focus({ preventScroll: true });
+            }, { once: true });
+          };
+          row.onkeydown = (event) => {
+            if (event.key === 'Enter' || event.key === ' ') {
+              event.preventDefault();
+              row.click();
+            }
+          };
+        } else row.onclick = () => open(it);
         return row;
       }));
       list.scrollTop = top;
     };
     const load = every(60_000, async () => {
-      try { data = await api('/feeds', 'GET', 5000); lastKey = ''; render(); }
+      try { data = await api('/feeds', 'GET', 5000); render(); }
       catch (_) { if (!data) list.replaceChildren(h('div', 'empty', t('w.offline'))); return false; }
     });
     return { update() { load(); render(); } };

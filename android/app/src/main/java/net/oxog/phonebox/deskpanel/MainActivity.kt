@@ -55,6 +55,7 @@ import androidx.webkit.WebViewFeature
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.RejectedExecutionException
 import java.util.Locale
@@ -719,7 +720,10 @@ class MainActivity : Activity(), SensorEventListener {
      */
     private fun fromPanel(req: WebResourceRequest): Boolean =
         req.requestHeaders.keys.any { it.equals(PANEL_HEADER, ignoreCase = true) } ||
-            (req.method == "GET" && req.url.path in READ_ONLY_IMAGES)
+            (req.method == "GET" && isReadOnlyImage(req.url.path))
+
+    private fun isReadOnlyImage(path: String?): Boolean =
+        path in READ_ONLY_IMAGES || (path != null && FEED_IMAGE_PATH.matches(path))
 
     private fun proxy(req: WebResourceRequest): WebResourceResponse {
         val path = req.url.encodedPath!!.removePrefix("/agent")
@@ -736,7 +740,7 @@ class MainActivity : Activity(), SensorEventListener {
         // panel header, so they get a sandbox even if the agent sends none.
         val headers = NO_STORE.toMutableMap()
         r.headers.forEach { (name, value) -> if (name.lowercase() in PASSED_HEADERS) headers[name] = value }
-        if (req.url.path in READ_ONLY_IMAGES) {
+        if (isReadOnlyImage(req.url.path)) {
             if (headers.keys.none { it.equals("Content-Security-Policy", ignoreCase = true) })
                 headers["Content-Security-Policy"] = "default-src 'none'; style-src 'unsafe-inline'; sandbox"
             if (headers.keys.none { it.equals("X-Content-Type-Options", ignoreCase = true) })
@@ -884,11 +888,17 @@ class MainActivity : Activity(), SensorEventListener {
         } catch (_: Throwable) {}
     }
 
+    private var articleDialog: ArticleDialog? = null
+    private val articleOpen = AtomicBoolean(false)
+
+    private val nightMode by lazy { NightMode(this) }
+
     override fun onResume() {
         super.onResume()
         ClipboardService.sync(applicationContext) // Phone bridge: starts, stops or reconnects it to match the switch
         if (!hasWeb) return
         resumed = true
+        if (BuildConfig.M7 && Build.VERSION.SDK_INT == 33) nightMode.resume()
         AppUpdate.onPanelResumed() // back from the installer's dialog (#1274)
         if (standbyMode != "off") {
             standbyHandler.removeCallbacks(standbyTick)
@@ -924,6 +934,7 @@ class MainActivity : Activity(), SensorEventListener {
     }
 
     override fun onPause() {
+        if (BuildConfig.M7 && Build.VERSION.SDK_INT == 33) nightMode.pause()
         // The flash goes out with the pause, under the lock the bridge's setTorch checks `resumed` with, so a light
         // that raced the pause cannot outlast it; the panel's own off may not run once the WebView is paused.
         synchronized(torch) {
@@ -946,6 +957,7 @@ class MainActivity : Activity(), SensorEventListener {
 
     override fun onDestroy() {
         destroyed = true
+        articleDialog?.dismiss()
         resumed = false
         PhoneMediaMonitor.onChange = null
         standbyDestroyed = true
@@ -1389,6 +1401,50 @@ class MainActivity : Activity(), SensorEventListener {
             }
         }
 
+        @JavascriptInterface
+        fun isM7Build(key: String): Boolean = ok(key) && BuildConfig.M7
+
+        @JavascriptInterface
+        fun isFeedArticleOpen(key: String): Boolean = ok(key) && articleOpen.get()
+
+        @JavascriptInterface
+        fun openFeedArticle(key: String, id: String): Boolean {
+            if (!isM7Build(key) || destroyed || !resumed || !FEED_ARTICLE_ID.matches(id)
+                || !articleOpen.compareAndSet(false, true)) return false
+            fun closed() {
+                articleDialog = null
+                if (destroyed || !hasWeb) {
+                    articleOpen.set(false)
+                    return
+                }
+                // Let the panel restore focus and set its grace period before releasing queued navigation.
+                web.evaluateJavascript("window.dispatchEvent(new Event('phonebox-feed-closed'))") {
+                    articleOpen.set(false)
+                }
+            }
+            runOnUiThread {
+                if (destroyed || !resumed) {
+                    closed()
+                    return@runOnUiThread
+                }
+                articleDialog = ArticleDialog(this@MainActivity, {
+                    val reply = link.request("GET", "/api/feeds/article/$id", 5000)
+                    reply.body.bufferedReader().use {
+                        if (reply.code == 200) JSONObject(it.readText()).optString("url") else null
+                    }
+                }, ::closed).also { it.show() }
+            }
+            return true
+        }
+
+        @JavascriptInterface
+        fun hasNightMode(key: String): Boolean = isM7Build(key) && Build.VERSION.SDK_INT == 33
+
+        @JavascriptInterface
+        fun openNightMode(key: String) {
+            if (hasNightMode(key)) runOnUiThread { if (resumed) nightMode.settings() }
+        }
+
         /** Offers the panel as a home app (see HomeAlias in the manifest); the agent can then make it the default. */
         @JavascriptInterface
         fun setHomeScreen(key: String, on: Boolean) {
@@ -1439,7 +1495,7 @@ class MainActivity : Activity(), SensorEventListener {
          * callback holding this activity. The download itself runs on the updater's own worker.
          */
         @JavascriptInterface
-        fun updateApp(key: String) { if (ok(key)) runOnUiThread { if (!destroyed) appUpdateLazy.value.start() } }
+        fun updateApp(key: String) { if (ok(key) && !BuildConfig.M7) runOnUiThread { if (!destroyed) appUpdateLazy.value.start() } }
     }
 
     companion object {
@@ -1457,6 +1513,8 @@ class MainActivity : Activity(), SensorEventListener {
         /** The panel stream's longest wait between failed attempts (#1035); [AgentStream] starts at 2 s and doubles. */
         const val PANEL_STREAM_RETRY_MAX_MS = 30_000L
         private const val FD_CENSUS_KEY = "fd-census"
+        private val FEED_ARTICLE_ID = Regex("[0-9a-f]{16}")
+        private val FEED_IMAGE_PATH = Regex("/agent/api/feeds/image/[0-9a-f]{16}")
         private val READ_ONLY_IMAGES = setOf("/agent/api/art", "/agent/api/controls/radio-logo", "/agent/api/apps/icon", "/agent/api/discord/img", "/agent/api/shortcuts/icon",
             "/agent/api/steam/cover", "/agent/api/wallpaper")
         private val PASSED_HEADERS = setOf("content-security-policy", "x-content-type-options")

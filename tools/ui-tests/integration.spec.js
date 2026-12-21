@@ -893,6 +893,26 @@ test('news feeds scroll, mark opened articles and wrap headlines', async ({ page
   expect(await title.evaluate((el) => [getComputedStyle(el).whiteSpace, getComputedStyle(el).webkitLineClamp])).toEqual(['normal', '2']);
 });
 
+test('unchanged news keeps its cards mounted when the timestamps refresh', async ({ page }) => {
+  await page.clock.install();
+  await layout(page, [widget('feeds', { showTime: true })]);
+  await page.evaluate(async () => {
+    const { api } = await import('/panel/main.js');
+    const data = await api('/feeds');
+    data.items[0].title = 'Stable headline';
+    const fetchDemo = window.fetch;
+    window.fetch = (url, init) => String(url).endsWith('/api/feeds')
+      ? Promise.resolve(Response.json(data))
+      : fetchDemo(url, init);
+  });
+  const card = page.locator('.w-feeds .fd-i').first();
+  await page.clock.fastForward(65_000);
+  await expect(card).toContainText('Stable headline');
+  await card.evaluate((node) => { window.newsCard = node; });
+  await page.clock.fastForward(65_000);
+  expect(await card.evaluate((node) => node === window.newsCard)).toBe(true);
+});
+
 // Each News feeds widget follows its own "open" option, and the demo, like the agent, ignores disabled pages.
 test('news feeds open only from a widget whose own option allows it', async ({ page }) => {
   await layout(page, [

@@ -9,16 +9,20 @@ plugins {
 fun signingValue(name: String): String? =
     (project.findProperty(name) as String?) ?: System.getenv(name)
 
+val m7 = project.hasProperty("phoneboxM7")
+
 android {
     namespace = "net.oxog.phonebox.deskpanel"
     compileSdk = 35
 
     defaultConfig {
-        applicationId = "net.oxog.phonebox.deskpanel"
+        applicationId = if (m7) "net.oxog.phonebox.deskpanel.m7" else "net.oxog.phonebox.deskpanel"
+        manifestPlaceholders["panelLabel"] = if (m7) "PhoneBox M7" else "PhoneBox"
+        buildConfigField("boolean", "M7", m7.toString())
         minSdk = 21 // Android 5.0; see CONTRIBUTING.md before changing it
         targetSdk = 35
-        versionCode = 74
-        versionName = "0.10.20"
+        versionCode = if (m7) 81 else 74
+        versionName = if (m7) "0.10.20-m7.7" else "0.10.20"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
@@ -39,6 +43,11 @@ android {
             isMinifyEnabled = false
             signingConfig = signingConfigs.findByName("release") ?: signingConfigs.getByName("debug")
         }
+    }
+
+    if (m7) {
+        sourceSets.getByName("debug").manifest.srcFile("src/m7/AndroidManifest.xml")
+        sourceSets.getByName("release").manifest.srcFile("src/m7/AndroidManifest.xml")
     }
 
     buildFeatures {

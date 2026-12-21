@@ -78,7 +78,7 @@ export const $ = (id) => document.getElementById(id);
 // The native bridge (window.Android) is in every frame, sandboxed widgets included, so each call carries a key that only
 // the panel's own frames receive (MainActivity.bridgeKey). This wrapper adds it.
 const BRIDGE = ['battery', 'buzz', 'haptic', 'is24Hour', 'pcs', 'connectionSettings', 'selectPc', 'forgetPc', 'setBrightness', 'setHomeScreen', 'setOrientation',
-  'setPinned', 'setVolumeKeys', 'setStandby', 'setLanguage', 'transport', 'sensors', 'version', 'canListen', 'listen', 'stopListening', 'cancelListening', 'trackpad', 'canWake', 'wakePc', 'openBridge', 'phoneMedia', 'phoneMediaArt', 'phoneMediaControl', 'phoneAudio', 'phoneVolume', 'phoneMute', 'openGitHubPullRequest', 'nextAlarm', 'openAlarms', 'setTorch',
+  'isM7Build', 'openFeedArticle', 'isFeedArticleOpen', 'hasNightMode', 'openNightMode', 'setPinned', 'setVolumeKeys', 'setStandby', 'setLanguage', 'transport', 'sensors', 'version', 'canListen', 'listen', 'stopListening', 'cancelListening', 'trackpad', 'canWake', 'wakePc', 'openBridge', 'phoneMedia', 'phoneMediaArt', 'phoneMediaControl', 'phoneAudio', 'phoneVolume', 'phoneMute', 'openGitHubPullRequest', 'nextAlarm', 'openAlarms', 'setTorch',
   'phoneApps', 'launchApp', 'updateApp'];
 export const bridge = typeof Android === 'undefined' ? null : Object.fromEntries(BRIDGE.filter((m) => typeof Android[m] === 'function')
   .map((m) => [m, (...args) => Android[m](window.__phoneboxKey || '', ...args)]));
@@ -1049,7 +1049,7 @@ export function renderStatus(el, o = {}) {
   // u.app follows whichever phone spoke to the agent last: this phone decides by its own version where it can tell
   let mine = '';
   try { mine = bridge?.version?.() || ''; } catch (_) {}
-  const appOld = u ? (mine ? olderVersion(mine, u.latest) : !!u.app) : false;
+  const appOld = u && !bridge?.isM7Build?.() ? (mine ? olderVersion(mine, u.latest) : !!u.app) : false;
   if (u && (appOld || u.agent)) {
     // a phone not on USB (its port may only charge) gets the app from the agent itself when tapped (#1274), when the agent
     // can hand it over (u.wifiApk: a release with SHA256SUMS, and an agent that has the path); otherwise it still says to
@@ -2722,6 +2722,7 @@ const pageWidth = () => pager.clientWidth || window.innerWidth;
 const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
 export const scrollBehavior = () => eInk || reducedMotion.matches ? 'auto' : 'smooth';
 
+let articleResumeAt = 0;
 let rotAt = Date.now(); // when automatic rotation last counted from (its own step or any page change)
 export function goPage(i, instant = false) {
   i = Math.max(0, Math.min(pages.length - 1, i));
@@ -2749,7 +2750,7 @@ export function gotoPageRef(ref) {
 /** The next or previous page from the computer (/api/goto/next, /api/goto/prev): the panel alone knows which page it
  *  shows, so the request carries no position of its own (#616). Like a swipe or an arrow key: it does not queue. */
 export function stepPage(dir) {
-  if (PREVIEW || pages.length < 2) return;
+  if (PREVIEW || pages.length < 2 || bridge?.isFeedArticleOpen?.()) return;
   lastTouch = Date.now();
   goPage(curPage + (dir === 'prev' ? -1 : 1), true);
 }
@@ -2835,7 +2836,7 @@ export function requestBack(rule) {
 /** Seconds of no touch after which this page goes home (0 = stay). */
 const idleLimit = () => pages[curPage]?.idleSec ?? dsp().idleReturnSec ?? 90;
 function idleDue() {
-  if (pagePaused) return false;
+  if (pagePaused || bridge?.isFeedArticleOpen?.()) return false;
   const idle = idleLimit();
   if (!(idle > 0)) return false;
   const maxHold = (dsp().holdMaxMin ?? 30) * 60_000;
@@ -2851,7 +2852,7 @@ function softGo(i) {
   const pausedBefore = pagePaused; // the Back key goes home through here while paused, and that must still work
   setTimeout(() => {
     pager.classList.remove('fade');
-    if (pagePaused && !pausedBefore) return; // paused during the fade: this automatic switch is dropped
+    if (bridge?.isFeedArticleOpen?.() || (pagePaused && !pausedBefore)) return; // paused during the fade: this automatic switch is dropped
     goPage(i, true);
   }, document.body.dataset.theme === 'instrument' ? 180 : 320); // the length of #pager's fade in the theme's CSS
 }
@@ -2926,6 +2927,7 @@ function waitReason(req) {
 }
 
 export function pump() {
+  if (bridge?.isFeedArticleOpen?.() || Date.now() < articleResumeAt) { navCount = null; return; }
   const req = nextRequest();
   if (!req) { navCount = null; renderNav(); clearInterval(navTimer); navTimer = 0; return; }
   if (!navTimer) navTimer = setInterval(pump, 250);
@@ -2953,8 +2955,14 @@ function rotationPages() {
   return list.length >= 2 ? list : null;
 }
 /** The next page id to step to, or null when a step would have to wait: it is skipped, never queued. */
+window.addEventListener('phonebox-feed-closed', () => {
+  rotAt = Date.now();
+  lastTouch = lastUserTouch = rotAt;
+  articleResumeAt = rotAt + 5000;
+});
+
 export function rotationDue(now = Date.now()) {
-  if (PREVIEW) return null;
+  if (PREVIEW || bridge?.isFeedArticleOpen?.() || now < articleResumeAt) return null;
   const d = dsp();
   if (!d.rotationEnabled) return null;
   const sec = Math.min(3600, Math.max(5, +d.rotationSec || 15));
@@ -3117,6 +3125,7 @@ export function openOverview() {
   renderAodBtn();
   // the phone's own Phone bridge screen (clipboard sharing with a Mac): only inside the Android app, and only when the agent
   // says it has a bridge (macOS). A Windows or Linux agent, or one from before the bridge, sends no such flag: no button.
+  $('ovNight').hidden = PREVIEW || !bridge?.hasNightMode?.();
   const ob = $('ovBridge');
   ob.hidden = PREVIEW || !bridge?.openBridge || cfg.bridge?.supported !== true;
   ob.replaceChildren(icon('smartphone', 'm'), t('s.bridge.title'));
@@ -3152,6 +3161,7 @@ $('ovRules').addEventListener('click', (e) => { e.stopPropagation(); toggleRules
 $('ovAod').addEventListener('click', (e) => { e.stopPropagation(); haptic(); setAod(!aodOn); });
 $('nAodExit').addEventListener('click', (e) => { e.stopPropagation(); setAod(false); });
 document.body.classList.toggle('aod', aodOn);
+$('ovNight').addEventListener('click', (e) => { e.stopPropagation(); haptic(); closeOverview(); bridge?.openNightMode?.(); });
 $('ovBridge').addEventListener('click', (e) => { e.stopPropagation(); haptic(); closeOverview(); bridge?.openBridge?.(); });
 $('ovConn').addEventListener('click', (e) => { e.stopPropagation(); haptic(); closeOverview(); bridge?.connectionSettings?.(); });
 

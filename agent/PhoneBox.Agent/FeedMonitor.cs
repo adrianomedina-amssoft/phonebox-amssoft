@@ -8,13 +8,18 @@ using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
 using System.Xml;
 using System.Xml.Linq;
+using Microsoft.Extensions.Caching.Memory;
 
 namespace PhoneBox.Agent;
 
 /// <summary>One headline. <see cref="Link"/> stays on this computer: the phone opens an item by its id.</summary>
-public sealed record FeedItem(string Id, string Title, string Source, long Published, [property: JsonIgnore] string? Link, string Category = "")
+public sealed record FeedItem(string Id, string Title, string Source, long Published, [property: JsonIgnore] string? Link, string Category = "", [property: JsonIgnore] string? Image = null,
+    [property: JsonIgnore] bool AgencyPreview = false)
 {
     public bool Openable => Link is not null;
+    [JsonIgnore] private string? ImageKey => Image ?? (AgencyPreview ? Link : null);
+    public bool HasImage => ImageKey is not null;
+    public string? ImageVersion => ImageKey is { } key ? FeedParser.IdOf(Id, key) : null;
 }
 
 public sealed record FeedSnapshot(IReadOnlyList<FeedItem> Items, long Updated, IReadOnlyList<string> Errors);
@@ -32,6 +37,7 @@ public sealed class FeedMonitor(ConfigStore config, ILogger<FeedMonitor> log) : 
     private const int MaxPerFeed = 50, MaxItems = 200;
 
     private readonly Lock _gate = new();
+    private readonly MemoryCache _agencyImages = new(new MemoryCacheOptions { SizeLimit = 16 * 1024 * 1024 });
     private readonly Dictionary<string, FeedState> _feeds = [];
     private volatile FeedSnapshot _snap = new([], 0, []);
 
@@ -58,6 +64,56 @@ public sealed class FeedMonitor(ConfigStore config, ILogger<FeedMonitor> log) : 
     }
 
     public FeedSnapshot Snapshot() => _snap;
+
+    internal async Task<(byte[] Bytes, string Mime)?> ImageAsync(string id, string? version, CancellationToken ct)
+    {
+        var item = _snap.Items.FirstOrDefault(i => i.Id == id);
+        if (item is null || !item.HasImage || (version is not null && version != item.ImageVersion)) return null;
+        var cacheKey = item.ImageVersion!;
+        if (item.AgencyPreview && _agencyImages.TryGetValue(cacheKey, out (byte[] Bytes, string Mime) cached))
+            return cached;
+
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeout.CancelAfter(TimeSpan.FromSeconds(8));
+        var image = item.Image is null ? null : await DownloadImageAsync(item.Image, null, timeout.Token);
+        if (!item.AgencyPreview || timeout.IsCancellationRequested) return image;
+
+        if (image is null)
+        {
+            try
+            {
+                var head = await FeedHttp.GetAgencyHeadAsync(Client(false), item.Link!, timeout.Token);
+                var cover = FeedParser.AgencyImageOf(head);
+                if (cover is null || cover == item.Image) return null;
+                image = await DownloadImageAsync(cover, FeedParser.AgencyImageHost, timeout.Token);
+            }
+            catch (Exception ex) when (ex is HttpRequestException or IOException or OperationCanceledException)
+            {
+                return null;
+            }
+        }
+
+        if (image is { } valid)
+            _agencyImages.Set(cacheKey, valid, new MemoryCacheEntryOptions()
+                .SetSize(valid.Bytes.Length).SetAbsoluteExpiration(Interval));
+        return image;
+    }
+
+    private async Task<(byte[] Bytes, string Mime)?> DownloadImageAsync(string address, string? requiredHost, CancellationToken ct)
+    {
+        try
+        {
+            var response = await FeedHttp.GetAsync(_ => Client(false), address, null, null, ct,
+                raster: true, requiredHost: requiredHost);
+            if (response.Body is { } bytes &&
+                PhotoFrame.MimeOf(bytes) is ("image/jpeg" or "image/png" or "image/webp") and var mime &&
+                PhotoFrame.SizeOf(bytes, mime) is { W: >= 60 and <= 8192, H: >= 60 and <= 8192 } size &&
+                (long)size.W * size.H <= PhotoFrame.MaxPhonePixels)
+                return (bytes, mime);
+        }
+        catch (Exception ex) when (ex is HttpRequestException or IOException or OperationCanceledException) { }
+        return null;
+    }
 
     /// <summary>Feeds are fetched only while an enabled page (or an enabled Smart Stack child) shows the widget.</summary>
     public bool Shown() => config.Get().Widgets(enabledPagesOnly: true).Any(w => w.Type == WidgetType);
@@ -146,6 +202,23 @@ public sealed class FeedMonitor(ConfigStore config, ILogger<FeedMonitor> log) : 
     }
 
     /// <summary>Opens a headline from the current list on this computer; returns an error message, or null when it worked.</summary>
+    internal Uri? ArticleAddress(string id)
+    {
+        var item = _snap.Items.FirstOrDefault(i => i.Id == id);
+        if (item is null || !config.Get().Widgets(enabledPagesOnly: true).Any(w =>
+            w.Type == WidgetType && w.Bool("readOnTablet") == true
+            && Matches(w.Str("feed"), item.Source) && Matches(w.Str("category"), item.Category))) return null;
+        return PublisherAddress(item.Link);
+    }
+
+    private static bool Matches(string? filter, string value) =>
+        string.IsNullOrWhiteSpace(filter) || string.Equals(filter.Trim(), value, StringComparison.OrdinalIgnoreCase);
+
+    internal static Uri? PublisherAddress(string? raw) =>
+        FeedHttp.ParseTarget(raw) is { Scheme: "https", IsDefaultPort: true } url &&
+        url.IdnHost is "agenciabrasil.ebc.com.br" or "tecnoblog.net" or "cert.br" or "cursos.cert.br" or "cartilha.cert.br" or "forum.cert.br"
+        ? url : null;
+
     public string? Open(string? id)
     {
         if (!OpenAllowed()) return "Opening articles is off: turn on \"Open articles on the PC\" in the News feeds widget's settings";
@@ -192,6 +265,7 @@ public sealed class FeedMonitor(ConfigStore config, ILogger<FeedMonitor> log) : 
 
     public override void Dispose()
     {
+        _agencyImages.Dispose();
         _public?.Dispose();
         _local?.Dispose();
         base.Dispose();
@@ -283,23 +357,38 @@ internal static class FeedHttp
         return string.IsNullOrEmpty(u.UserInfo) ? u : null;
     }
 
+    internal static async Task<string> GetAgencyHeadAsync(HttpClient client, string address, CancellationToken ct)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Get, address);
+        request.Headers.UserAgent.ParseAdd($"PhoneBox/{AppPaths.Version}");
+        request.Headers.Accept.ParseAdd("text/html");
+        using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
+        if (!response.IsSuccessStatusCode || response.Content.Headers.ContentType?.MediaType != "text/html") return "";
+        await using var stream = await response.Content.ReadAsStreamAsync(ct);
+        var bytes = new byte[16 * 1024];
+        var length = await stream.ReadAtLeastAsync(bytes, bytes.Length, false, ct);
+        return Encoding.UTF8.GetString(bytes, 0, length);
+    }
+
     /// <param name="client">The client for a hop: <c>client(true)</c> may reach private addresses, <c>client(false)</c> only public ones.</param>
     /// <param name="maxBytes">The largest body taken (<see cref="MaxBytes"/> for a feed; a calendar may be larger).</param>
     /// <param name="accept">The Accept header (a feed's types by default).</param>
     internal static async Task<Response> GetAsync(Func<bool, HttpClient> client, string configured, string? etag, string? lastModified, CancellationToken ct,
-        int maxBytes = MaxBytes, string accept = FeedAccept)
+        int maxBytes = MaxBytes, string accept = FeedAccept, bool raster = false, string? requiredHost = null)
     {
         var first = ParseTarget(configured) ?? throw new HttpRequestException("the address must start with http:// or https://");
         var uri = first;
         for (var hop = 0; ; hop++)
         {
+            if (requiredHost is not null && (uri.Scheme != Uri.UriSchemeHttps || !uri.IsDefaultPort || uri.IdnHost != requiredHost))
+                throw new HttpRequestException("redirected outside the image publisher");
             var allowPrivate = string.Equals(uri.Host, first.Host, StringComparison.OrdinalIgnoreCase) && IsLocalName(first.Host);
             // a literal address that is not allowed can be refused before any connection
             if (IPAddress.TryParse(uri.Host, out var lit) && !Allowed(lit, allowPrivate))
                 throw new HttpRequestException($"refused: {uri.Host} is not a public address");
             using var req = new HttpRequestMessage(HttpMethod.Get, uri);
             req.Headers.UserAgent.ParseAdd($"PhoneBox/{AppPaths.Version}");
-            req.Headers.Accept.ParseAdd(accept);
+            req.Headers.Accept.ParseAdd(raster ? "image/webp, image/png, image/jpeg, */*;q=0.1" : accept);
             if (hop == 0 && etag is not null) req.Headers.TryAddWithoutValidation("If-None-Match", etag);
             if (hop == 0 && lastModified is not null) req.Headers.TryAddWithoutValidation("If-Modified-Since", lastModified);
             using var res = await client(allowPrivate).SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct);
@@ -308,7 +397,10 @@ internal static class FeedHttp
             {
                 if (hop >= MaxRedirects) throw new HttpRequestException("too many redirects");
                 var loc = res.Headers.Location ?? throw new HttpRequestException($"HTTP {code} without a Location");
-                uri = ParseTarget(new Uri(uri, loc).AbsoluteUri) ?? throw new HttpRequestException("redirected to an address that is not http(s)");
+                if (!Uri.TryCreate(uri, loc, out var target) || ParseTarget(target.AbsoluteUri) is not { } next
+                    || raster && next.Scheme != Uri.UriSchemeHttps)
+                    throw new HttpRequestException("redirected to an unsupported address");
+                uri = next;
                 continue;
             }
             if (res.StatusCode == HttpStatusCode.NotModified) return new(null, uri, true, etag, lastModified);
@@ -333,6 +425,9 @@ internal static class FeedHttp
 internal static partial class FeedParser
 {
     private const int MaxTitle = 300;
+
+    internal const string AgencyImageHost = "imagens.ebc.com.br";
+    internal const string AgencyFeed = "https://agenciabrasil.ebc.com.br/rss/ultimasnoticias/feed.xml";
 
     // .NET reads feeds in legacy encodings (windows-1251 and others) only with this provider
     static FeedParser() => Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
@@ -368,11 +463,85 @@ internal static partial class FeedParser
             var date = atom
                 ? Child(e, "published")?.Value ?? Child(e, "updated")?.Value
                 : Child(e, "pubDate")?.Value ?? Child(e, "date")?.Value; // dc:date in RSS 1.0
-            list.Add(new FeedItem(IdOf(feedKey, key!), title, "", ParseDate(date), link));
+            var image = ImageOf(e, baseUri);
+            var agencyPreview = feedKey == AgencyFeed &&
+                FeedHttp.ParseTarget(link) is { Scheme: "https", IsDefaultPort: true, IdnHost: "agenciabrasil.ebc.com.br" } article
+                && article.AbsolutePath.Contains("/noticia/", StringComparison.Ordinal);
+            list.Add(new FeedItem(IdOf(feedKey, key!), title, "", ParseDate(date), link, Image: image, AgencyPreview: agencyPreview));
             if (list.Count >= max) break;
         }
         return list;
     }
+
+    private static string? ImageOf(XElement entry, Uri baseUri)
+    {
+        foreach (var media in entry.Descendants().Where(e => e.Name.NamespaceName.TrimEnd('/') == "http://search.yahoo.com/mrss"
+            && (e.Name.LocalName == "thumbnail" || e.Name.LocalName == "content" &&
+                ((string?)e.Attribute("medium") == "image" || ((string?)e.Attribute("type"))?.StartsWith("image/") == true))))
+            if (EditorialImage((string?)media.Attribute("url"), baseUri) is { } image) return image;
+
+        foreach (var attachment in entry.Elements().Where(e => e.Name.LocalName is "enclosure" or "link"
+            && ((string?)e.Attribute("type"))?.StartsWith("image/") == true))
+            if (EditorialImage((string?)attachment.Attribute("url") ?? (string?)attachment.Attribute("href"), baseUri) is { } image) return image;
+
+        foreach (var content in entry.Elements().Where(e => e.Name.LocalName is "encoded" or "description" or "content" or "summary"))
+            foreach (Match tag in ImageTags().Matches(content.Value))
+            {
+                if (SmallImage().IsMatch(tag.Value)) continue;
+                var src = ImageSource().Match(tag.Value);
+                if (src.Success && EditorialImage(WebUtility.HtmlDecode(src.Groups[1].Value), baseUri) is { } image) return image;
+            }
+        return null;
+    }
+
+    internal static string? AgencyImageOf(string html)
+    {
+        var end = html.IndexOf("</head", StringComparison.OrdinalIgnoreCase);
+        if (end >= 0) html = html[..end];
+        foreach (Match meta in MetaTags().Matches(html))
+        {
+            string? property = null, content = null;
+            foreach (Match attribute in MetaAttributes().Matches(meta.Value))
+            {
+                if (attribute.Groups[1].Value.Equals("property", StringComparison.OrdinalIgnoreCase))
+                    property = attribute.Groups[3].Value;
+                else content = attribute.Groups[3].Value;
+            }
+
+            if (property?.Equals("og:image", StringComparison.OrdinalIgnoreCase) == true &&
+                FeedHttp.ParseTarget(WebUtility.HtmlDecode(content)) is { Scheme: "https", IsDefaultPort: true, IdnHost: AgencyImageHost } image &&
+                EditorialImage(image.AbsoluteUri, image) is { } photo) return photo;
+        }
+        return null;
+    }
+
+    [GeneratedRegex("""<meta\b[^>]{0,4096}>""", RegexOptions.IgnoreCase)]
+    private static partial Regex MetaTags();
+
+    [GeneratedRegex("""\s(property|content)\s*=\s*(["'])(.*?)\2""", RegexOptions.IgnoreCase)]
+    private static partial Regex MetaAttributes();
+
+    private static string? EditorialImage(string? value, Uri baseUri)
+    {
+        if (string.IsNullOrWhiteSpace(value) || !Uri.TryCreate(baseUri, value.Trim(), out var uri) ||
+            uri.Scheme != Uri.UriSchemeHttps || FeedHttp.ParseTarget(uri.AbsoluteUri) is null) return null;
+        var path = uri.AbsolutePath.ToLowerInvariant();
+        if (path.EndsWith(".svg") || path.EndsWith(".gif") || path.EndsWith(".ico") || path.EndsWith("/ebc.png") ||
+            path.Contains("/wp-content/themes/") || ImageDecoration().IsMatch(path[(path.LastIndexOf('/') + 1)..])) return null;
+        return uri.AbsoluteUri;
+    }
+
+    [GeneratedRegex("""<img\b[^>]{0,4096}>""", RegexOptions.IgnoreCase)]
+    private static partial Regex ImageTags();
+
+    [GeneratedRegex("""\ssrc\s*=\s*["']([^"']+)["']""", RegexOptions.IgnoreCase)]
+    private static partial Regex ImageSource();
+
+    [GeneratedRegex("""(?:^|[^a-z0-9])(?:logo|pixel|icon)(?:[^a-z0-9]|$)""")]
+    private static partial Regex ImageDecoration();
+
+    [GeneratedRegex("""\b(?:width|height)\s*[:=]\s*["']?(?:[0-9]|[1-5][0-9])(?:px)?\b""", RegexOptions.IgnoreCase)]
+    private static partial Regex SmallImage();
 
     internal static string IdOf(string feedKey, string itemKey) =>
         Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(feedKey + "\n" + itemKey)))[..16];

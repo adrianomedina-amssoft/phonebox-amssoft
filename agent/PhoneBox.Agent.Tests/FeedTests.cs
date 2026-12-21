@@ -18,6 +18,28 @@ public sealed class FeedParserTests
     public void TheLaunchedAddressHasNoRawBracketsAfterTheHost(string link, string expected) =>
         Assert.Equal(expected, FeedParser.LaunchAddress(FeedParser.SafeLink(link)!));
 
+    [Fact]
+    public void EditorialImagesExcludeLogosAndTrackingPixels()
+    {
+        const string rss = """
+            <rss><channel>
+              <item><title>With photo</title><description><![CDATA[
+                <img src="/logo.svg"><img src="/pixel.png" style="width:1px">
+                <img src="/wp-content/themes/tb/blocks/toc-oferta/img/amz.png" alt="Amazon">
+                <img src="/silicon-valley.jpg">
+              ]]></description></item>
+              <item><title>Without photo</title><description><![CDATA[
+                <img src="/ebc.png?id=12"><img src="/badge.png" width="16">
+              ]]></description></item>
+            </channel></rss>
+            """;
+        var items = FeedParser.Parse(System.Text.Encoding.UTF8.GetBytes(rss), new Uri("https://example.org/feed"), "feed", 5);
+        Assert.Equal("https://example.org/silicon-valley.jpg", items[0].Image);
+        Assert.True(items[0].HasImage);
+        Assert.False(items[1].HasImage);
+        Assert.DoesNotContain("silicon-valley.jpg", System.Text.Json.JsonSerializer.Serialize(items[0]));
+    }
+
     // #386, #411: explorer.exe opens File Explorer instead of the browser for some addresses (a 473-character one, a short
     // one with a query string), so the address goes to url.dll instead
     [Fact]
@@ -29,6 +51,15 @@ public sealed class FeedParserTests
         Assert.False(psi.UseShellExecute); // .coderabbit.yaml: ArgumentList only, no shell
         Assert.Equal(["url.dll,FileProtocolHandler", FeedParser.LaunchAddress(uri)], psi.ArgumentList);
     }
+
+    [Theory]
+    [InlineData("https://cursos.cert.br/curso", true)]
+    [InlineData("https://tecnoblog.net/materia", true)]
+    [InlineData("https://tecnoblog.net.example/materia", false)]
+    [InlineData("https://user@tecnoblog.net/materia", false)]
+    [InlineData("http://tecnoblog.net/materia", false)]
+    public void TabletReaderOnlyOffersSupportedHttpsPublishers(string url, bool allowed) =>
+        Assert.Equal(allowed, FeedMonitor.PublisherAddress(url) is not null);
 
     private static readonly Uri Base = new("https://example.com/blog/feed.xml");
     private static List<FeedItem> Parse(string xml, int max = 50) => FeedParser.Parse(Encoding.UTF8.GetBytes(xml), Base, "k", max);
@@ -457,6 +488,95 @@ public sealed class FeedMonitorTests : IDisposable
         _now += 1000;
         await m.TickAsync(CancellationToken.None);
         Assert.Equal(2, handler.Seen.Count);
+    }
+
+    // JPEG frame header with the dimensions used by the preview reader.
+    private static byte[] JpegHeader(byte side) =>
+        [0xff, 0xd8, 0xff, 0xc0, 0, 11, 8, 0, side, 0, side, 1, 1, 0x11, 0];
+
+    [Fact]
+    public async Task ImageVersionAndRasterAcceptHeaderControlThumbnailDelivery()
+    {
+        const string rss = """
+            <rss><channel><item><guid>same-story</guid><title>Hello</title>
+              <enclosure url="https://cdn.example/article.jpg" type="image/jpeg"/>
+            </item></channel></rss>
+            """;
+        byte[] photo = JpegHeader(200);
+        using var handler = new FeedHttpTests.Fake(req =>
+        {
+            if (req.RequestUri!.Host == "feeds.example") return FeedHttpTests.Ok(rss);
+            Assert.Contains(req.Headers.Accept, type => type.MediaType == "image/jpeg");
+            Assert.DoesNotContain(req.Headers.Accept, type => type.MediaType == "application/rss+xml");
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new ByteArrayContent(photo),
+            };
+        });
+        using var monitor = Monitor(Config(), handler);
+        await monitor.TickAsync(CancellationToken.None);
+        var item = Assert.Single(monitor.Snapshot().Items);
+        Assert.NotEqual(item.ImageVersion, (item with { Image = "https://cdn.example/replacement.jpg" }).ImageVersion);
+        Assert.Null(await monitor.ImageAsync(item.Id, "old-version", CancellationToken.None));
+        Assert.Single(handler.Seen);
+        Assert.Equal("image/jpeg", (await monitor.ImageAsync(item.Id, item.ImageVersion, CancellationToken.None))?.Mime);
+        photo = [0xff, 0xd8, 0xff];
+        Assert.Null(await monitor.ImageAsync(item.Id, item.ImageVersion, CancellationToken.None));
+        photo = JpegHeader(1);
+        Assert.Null(await monitor.ImageAsync(item.Id, item.ImageVersion, CancellationToken.None));
+        photo = [0, 0, 1, 0];
+        Assert.Null(await monitor.ImageAsync(item.Id, item.ImageVersion, CancellationToken.None));
+    }
+
+    [Theory]
+    [InlineData("ebc.png", false)]
+    [InlineData("unavailable.jpg", false)]
+    [InlineData("tiny.jpg", false)]
+    [InlineData("ebc.png", true)]
+    public async Task AgencyThumbnailUsesOriginalMetadataAndCachesTheRaster(string inline, bool transientFailure)
+    {
+        const string agency = "https://agenciabrasil.ebc.com.br";
+        const string feedConfig = """
+            [{"name":"Agency","url":"https://agenciabrasil.ebc.com.br/rss/ultimasnoticias/feed.xml"}]
+            """;
+        var failOnce = transientFailure;
+        using var handler = new FeedHttpTests.Fake(request =>
+        {
+            var path = request.RequestUri!.AbsolutePath;
+            if (path.EndsWith("feed.xml")) return FeedHttpTests.Ok($"""
+                <rss><channel><item><title>Headline</title><link>{agency}/geral/noticia/post</link>
+                  <description><![CDATA[<img src="https://agenciabrasil.ebc.com.br/{inline}">]]></description>
+                </item></channel></rss>
+                """);
+            if (path == "/unavailable.jpg") return new HttpResponseMessage(HttpStatusCode.NotFound);
+            if (path == "/tiny.jpg")
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(JpegHeader(1)) };
+            if (failOnce)
+            {
+                failOnce = false;
+                return new HttpResponseMessage(HttpStatusCode.ServiceUnavailable);
+            }
+            if (path.EndsWith("/post")) return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("""
+                    <head><meta content='https://example.net/fake.jpg' property='og:image'>
+                    <meta content='https://imagens.ebc.com.br/real.jpg?x=1&amp;y=2' property='og:image'></head>
+                    """, Encoding.UTF8, "text/html"),
+            };
+            Assert.Equal("https://imagens.ebc.com.br/real.jpg?x=1&y=2", request.RequestUri.AbsoluteUri);
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(JpegHeader(200)) };
+        });
+        using var monitor = Monitor(Config(feeds: feedConfig), handler);
+        await monitor.TickAsync(CancellationToken.None);
+        var item = Assert.Single(monitor.Snapshot().Items);
+        Assert.True(item.HasImage);
+        Assert.Equal(inline == "ebc.png", item.Image is null);
+        Assert.Single(handler.Seen);
+        if (transientFailure)
+            Assert.Null(await monitor.ImageAsync(item.Id, item.ImageVersion, CancellationToken.None));
+        Assert.Equal("image/jpeg", (await monitor.ImageAsync(item.Id, item.ImageVersion, CancellationToken.None))?.Mime);
+        Assert.Equal("image/jpeg", (await monitor.ImageAsync(item.Id, item.ImageVersion, CancellationToken.None))?.Mime);
+        Assert.Equal(inline == "ebc.png" && !transientFailure ? 3 : 4, handler.Seen.Count);
     }
 
     [Fact]

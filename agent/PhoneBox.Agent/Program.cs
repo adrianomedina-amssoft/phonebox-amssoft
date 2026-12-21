@@ -1012,6 +1012,23 @@ app.MapPost("/api/calendars/mac", async (IServiceProvider services, Cancellation
     Results.Json(services.GetService<IMacCalendars>() is { } mac ? await mac.ListAsync(ask: true, ct) : MacCalendarSource.NotHere));
 
 // Headlines for the Feeds widget; the feed and article addresses stay here, the phone opens an article by its id.
+app.MapGet("/api/feeds/article/{id}", (string id, FeedMonitor feeds, HttpContext ctx) =>
+{
+    ctx.Response.Headers.CacheControl = "no-store";
+    return feeds.ArticleAddress(id) is { } address ? Results.Json(new { url = address.AbsoluteUri }) : Results.NotFound();
+});
+app.MapGet("/api/feeds/image/{id}", async (string id, string? v, FeedMonitor feeds, HttpContext ctx, CancellationToken ct) =>
+{
+    var image = await feeds.ImageAsync(id, v, ct);
+    if (image is null)
+    {
+        ctx.Response.Headers.CacheControl = "no-store";
+        return Results.NotFound();
+    }
+    ctx.Response.Headers.CacheControl = "private, max-age=900";
+    ctx.Response.Headers.XContentTypeOptions = "nosniff";
+    return Results.Bytes(image.Value.Bytes, image.Value.Mime);
+});
 app.MapGet("/api/feeds", (FeedMonitor feeds) =>
 {
     var s = feeds.Snapshot();
